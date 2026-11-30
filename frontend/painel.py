@@ -7,17 +7,24 @@ import streamlit as st
 from dados import (
     CSV,
     FAIXAS,
-    FILTROS_TRABALHO,
+    FILTROS_SAUDE,
     ROTULOS,
     carregar_dados,
     comparar_trabalho,
     diagnosticar_dados,
-    filtrar_trabalho,
+    filtrar_saude,
     matriz_correlacao,
     resumir_faixas,
     resumir_grupo,
 )
-from graficos import boxplot_notas, comparacao_trabalho, dispersao_estudo, mapa_correlacoes
+from graficos import (
+    boxplot_notas,
+    comparacao_trabalho,
+    dispersao_estudo,
+    intensidade_correlacao,
+    medianas_saude_mental,
+    ranking_correlacoes,
+)
 
 
 ASSETS = Path(__file__).resolve().parent / "assets"
@@ -100,147 +107,219 @@ def grafico(figura, chave, descricao):
     )
 
 
-def sintese_base(dados):
-    resumo = resumir_faixas(dados).reindex([FAIXAS[0], FAIXAS[-1]])
+LIMITE_DIFERENCA_PEQUENA = 3  # pontos de nota mediana
+
+
+def medianas_trabalho(comparacao):
+    """Medianas por faixa (linhas) para quem trabalha (Yes) e quem não trabalha (No)."""
+    return (
+        comparacao.pivot(index="faixa_estudo", columns="part_time_job", values="mediana")
+        .reindex(columns=["Yes", "No"])
+        .dropna()
+    )
+
+
+def proporcao_simples(parte, total):
+    """Converte uma proporção em "1 em cada N", mais fácil de ler que um percentual."""
+    if not parte:
+        return None
+    return f"cerca de 1 em cada {round(total / parte)}"
+
+
+def principais_achados(dados, correlacoes, comparacao):
+    resumo = resumir_faixas(dados).reindex(FAIXAS)
     if resumo["mediana"].isna().any():
         return
-    primeira, ultima = resumo["mediana"].map(lambda nota: numero_br(nota, 1))
-    estudantes = resumo.loc[FAIXAS[0], "estudantes"]
-    percentual = numero_br(estudantes / len(dados) * 100, 1)
+    primeira = numero_br(resumo.loc[FAIXAS[0], "mediana"], 1)
+    ultima = numero_br(resumo.loc[FAIXAS[-1], "mediana"], 1)
+    estudantes = int(resumo.loc[FAIXAS[0], "estudantes"])
+    proporcao = proporcao_simples(estudantes, len(dados))
+    estudo = correlacoes["study_hours_per_day"]
+    saude = correlacoes["mental_health_rating"]
+
+    itens = [
+        f"<li><strong>Tempo de estudo é o hábito mais ligado à nota</strong> (relação "
+        f"{intensidade_correlacao(estudo)}). A nota mediana vai de <strong>{primeira}</strong>, entre quem "
+        f"estuda menos de 2 h/dia, a <strong>{ultima}</strong>, entre quem estuda 4 h/dia ou mais.</li>",
+        f"<li><strong>Saúde mental vem em segundo</strong> (relação {intensidade_correlacao(saude)}): "
+        f"quem se avalia melhor tende a ter notas mais altas.</li>",
+    ]
+    medianas = medianas_trabalho(comparacao)
+    if not medianas.empty:
+        maior = (medianas["Yes"] - medianas["No"]).abs().max()
+        if maior < LIMITE_DIFERENCA_PEQUENA:
+            itens.append(
+                "<li><strong>Trabalhar meio período não aparece ligado a notas diferentes</strong> "
+                "quando se compara quem estuda o mesmo tempo.</li>"
+            )
+
+    criticos = filtrar_saude(dados, "Baixa (1 a 3)")
+    criticos = criticos.loc[criticos["faixa_estudo"].eq(FAIXAS[0]), "exam_score"]
+    grupo_critico = (
+        f" Entre eles, os {numero_br(len(criticos))} com saúde mental baixa (1 a 3) têm a menor nota mediana "
+        f"({numero_br(criticos.median(), 1)}) e podem precisar também de apoio emocional."
+        if len(criticos) else ""
+    )
+
     st.html(f"""
-        <section class="sintese-base" aria-labelledby="sintese-titulo">
-            <h3 id="sintese-titulo">O que os dados mostram</h3>
-            <p>A nota mediana é <strong>{primeira}</strong> entre quem estuda menos de 2 h/dia e
-            <strong>{ultima}</strong> entre quem estuda 4 h/dia ou mais.</p>
-            <p><strong>Uso pedagógico.</strong> A coordenação pode começar por conversas sobre rotina de
-            estudo com os {numero_br(estudantes)} estudantes da primeira faixa ({percentual}% da base)
-            e oferecer apoio para organizar o tempo de estudo.</p>
-        </section>
+        <details class="sintese-base" open>
+            <summary><h2 id="sintese-titulo">O que os dados mostram</h2></summary>
+            <ul>{''.join(itens)}</ul>
+            <p class="sintese-acao"><strong>Por onde começar.</strong> {numero_br(estudantes)} estudantes
+            ({proporcao}) estudam menos de 2 h/dia. Conversas sobre rotina e apoio para organizar o tempo
+            de estudo podem priorizar esse grupo.{grupo_critico}</p>
+            <p class="sintese-limite">O painel ajuda a dimensionar e priorizar grupos; ele não identifica
+            estudantes. As relações descrevem esta base e não provam causa e efeito.</p>
+        </details>
     """)
+
+
+def tabela_simples(rotulo, colunas, linhas):
+    cabecalho = "".join(f'<th scope="col">{coluna}</th>' for coluna in colunas)
+    corpo = "".join(
+        f'<tr><th scope="row">{linha[0]}</th>{"".join(f"<td>{celula}</td>" for celula in linha[1:])}</tr>'
+        for linha in linhas
+    )
+    return f"""
+        <div class="tabela">
+            <table aria-label="{rotulo}">
+                <thead><tr>{cabecalho}</tr></thead>
+                <tbody>{corpo}</tbody>
+            </table>
+        </div>
+    """
 
 
 def mostrar_grupos(dados):
     genero = resumir_grupo(dados, "gender")
     saude = resumir_grupo(dados, "mental_health_rating")
     rotulos = {"Female": "Feminino", "Male": "Masculino", "Other": "Outro"}
+
     titulo_painel(
-        "Notas por gênero e saúde mental",
-        "Cada tabela mostra o número de estudantes e a nota mediana de cada grupo.",
+        "Saúde mental e nota",
+        "Autoavaliação de saúde mental de 1 (pior) a 10 (melhor). Cada barra mostra a nota mediana do nível.",
     )
-    with st.container(key="grupos"):
-        coluna_genero, coluna_saude = st.columns(2)
-        with coluna_genero:
-            st.markdown("**Gênero registrado**")
-            st.table(
-                pd.DataFrame({
-                    "Gênero": genero.index.map(lambda item: rotulos.get(item, item)),
-                    "Alunos": genero["estudantes"].map(numero_br).to_numpy(),
-                    "Mediana": genero["mediana"].map(lambda nota: numero_br(nota, 2)).to_numpy(),
-                }),
-                hide_index=True,
-            )
-            if len(genero) > 1:
-                amplitude = genero["mediana"].max() - genero["mediana"].min()
-                st.caption(f"A diferença entre a maior e a menor mediana foi de {numero_br(amplitude, 1)} pontos.")
-        with coluna_saude:
-            st.markdown("**Avaliação de saúde mental**")
-            st.table(
-                pd.DataFrame({
-                    "Avaliação": saude.index,
-                    "Alunos": saude["estudantes"].map(numero_br).to_numpy(),
-                    "Mediana": saude["mediana"].map(lambda nota: numero_br(nota, 2)).to_numpy(),
-                }),
-                hide_index=True,
-            )
-            if len(saude) > 1:
-                inicial, final = saude.index[[0, -1]]
-                inicial_mediana, final_mediana = saude["mediana"].iloc[[0, -1]].map(
-                    lambda nota: numero_br(nota, 2)
-                )
-                st.caption(
-                    f"A mediana foi de {inicial_mediana} na avaliação {inicial} "
-                    f"e {final_mediana} na avaliação {final}."
-                )
+    if len(saude) > 1:
+        inicial, final = saude.index[[0, -1]]
+        inicial_mediana, final_mediana = saude["mediana"].iloc[[0, -1]].map(lambda nota: numero_br(nota, 1))
+        descricao = (
+            f"A nota mediana sobe de {inicial_mediana}, na avaliação {inicial}, "
+            f"para {final_mediana}, na avaliação {final}."
+        )
+    else:
+        descricao = "Nota mediana por nível de autoavaliação de saúde mental."
+    grafico(medianas_saude_mental(saude), "saude_mental", f"Gráfico de barras. {descricao}")
+    st.markdown(f"**{descricao}** Cada nível reúne cerca de 100 estudantes.")
+    st.caption(
+        "A base não documenta o sentido da escala. Adotamos 10 = melhor, a convenção usual "
+        "para autoavaliações e coerente com a relação positiva com a nota."
+    )
+
+    st.html('<h3 class="titulo-painel subtitulo-grupo">Gênero e nota</h3>')
+    st.html(tabela_simples(
+        "Nota mediana por gênero registrado",
+        ["Gênero registrado", "Alunos", "Mediana"],
+        [
+            [rotulos.get(item, item), numero_br(linha["estudantes"]), numero_br(linha["mediana"], 1)]
+            for item, linha in genero.iterrows()
+        ],
+    ))
+    if len(genero) > 1:
+        amplitude = genero["mediana"].max() - genero["mediana"].min()
+        st.markdown(
+            f"**As notas são praticamente iguais entre os gêneros** (diferença máxima de "
+            f"{numero_br(amplitude, 1)} ponto entre as medianas)."
+        )
 
 
-def evidencias(dados):
-    correlacoes = matriz_correlacao(dados)["exam_score"].drop("exam_score")
-    comparacao = comparar_trabalho(dados)
+def evidencias(dados, correlacoes, comparacao):
     diagnostico = diagnosticar_dados(dados)
 
     with st.container(key="evidencias", border=True, gap="small"):
         st.html(f"""
             <h2 class="titulo-evidencias">Evidências na base completa</h2>
             <p class="descricao-painel">Os gráficos e as conclusões desta seção usam os
-            {numero_br(len(dados))} estudantes da base.</p>
+            {numero_br(len(dados))} estudantes da base, sem o filtro de saúde mental.</p>
         """)
-        sintese_base(dados)
         horas, habitos, trabalho, grupos, qualidade = st.tabs(
-            ["Horas e notas", "Correlações", "Trabalho e estudo", "Gênero e saúde mental", "Qualidade dos dados"]
+            ["Horas e notas", "Hábitos e nota", "Trabalho e estudo", "Saúde mental e gênero", "Sobre os dados"]
         )
 
         with horas:
-            titulo_painel("Horas de estudo e nota na prova", "Cada ponto representa um estudante.")
+            titulo_painel(
+                "Horas de estudo e nota na prova",
+                "Cada ponto representa um estudante. As linhas tracejadas marcam os cortes de 2 h e 4 h das faixas.",
+            )
             grafico(
                 dispersao_estudo(dados),
                 "dispersao",
-                "Gráfico de dispersão das horas diárias de estudo e das notas individuais.",
+                "Gráfico de dispersão: quanto mais horas de estudo por dia, mais altas tendem a ser as notas.",
             )
-            estudo = numero_br(correlacoes["study_hours_per_day"], 3)
+            estudo = correlacoes["study_hours_per_day"]
             st.markdown(
-                f"**Mais horas de estudo acompanham notas mais altas.** A correlação de Pearson "
-                f"foi de **{estudo}**. Ainda há variação nas notas entre estudantes com tempos de estudo semelhantes."
+                f"**Mais horas de estudo acompanham notas mais altas: uma relação "
+                f"{intensidade_correlacao(estudo)}** (correlação de Pearson de {numero_br(estudo, 2)}). "
+                "Ainda assim, estudantes com o mesmo tempo de estudo têm notas diferentes, "
+                "então o tempo de estudo não explica tudo."
             )
 
         with habitos:
             titulo_painel(
-                "Ranking de correlações com a nota",
-                "Um valor positivo indica que valores mais altos da variável costumam aparecer com notas mais altas. "
-                "Um valor negativo indica o padrão oposto. Quanto mais longe de zero, mais forte é a associação linear.",
+                "Quais hábitos andam junto com a nota",
+                "Barras para a direita: quanto mais desse hábito, maior a nota costuma ser. "
+                "Para a esquerda: maior o hábito, menor a nota. Quanto mais longa a barra, mais forte a relação.",
             )
             grafico(
-                mapa_correlacoes(correlacoes, ROTULOS),
+                ranking_correlacoes(correlacoes, ROTULOS),
                 "correlacoes",
-                "Mapa de calor com o coeficiente de Pearson entre cada variável e a nota.",
+                "Barras com a correlação de cada hábito com a nota. Estudo tem relação forte e positiva; "
+                "saúde mental, moderada; os demais hábitos, fraca ou muito fraca.",
             )
-            saude = numero_br(correlacoes["mental_health_rating"], 3)
-            netflix = numero_br(correlacoes["netflix_hours"], 3)
-            redes = numero_br(correlacoes["social_media_hours"], 3)
+            negativas = correlacoes[correlacoes < 0].sort_values()
+            nomes_negativas = [
+                ROTULOS[nome] if ROTULOS[nome] == "Netflix" else ROTULOS[nome].lower() for nome in negativas.index
+            ]
+            texto_negativas = " e ".join(nomes_negativas)
             st.markdown(
-                f"**Saúde mental teve a segunda maior associação positiva ({saude}).** "
-                f"Netflix ({netflix}) e redes sociais ({redes}) tiveram associações negativas fracas."
+                "**Estudo se destaca muito à frente dos demais hábitos.** "
+                + (f"Tempo em {texto_negativas} tem relação negativa, mas fraca. " if texto_negativas else "")
+                + "Sono, exercício e presença aparecem com relações fracas ou muito fracas."
             )
 
         with trabalho:
             titulo_painel(
-                "Nota mediana por faixa e trabalho",
-                "Comparação entre estudantes com e sem trabalho de meio período, dentro de cada faixa.",
+                "Trabalho de meio período e nota",
+                "Nota mediana de quem trabalha e de quem não trabalha, comparando estudantes com o mesmo tempo de estudo.",
             )
-            grafico(
-                comparacao_trabalho(comparacao, FAIXAS),
-                "comparacao",
-                "As linhas comparam as notas medianas dos dois grupos de trabalho nas três faixas de estudo.",
-            )
-            medianas = (
-                comparacao.pivot(index="faixa_estudo", columns="part_time_job", values="mediana")
-                .reindex(columns=["Yes", "No"])
-                .dropna()
-            )
+            medianas = medianas_trabalho(comparacao)
             if not medianas.empty:
                 diferencas = medianas["Yes"] - medianas["No"]
                 faixa = diferencas.abs().idxmax()
-                maior = numero_br(diferencas.abs().loc[faixa], 2)
-                if len(medianas) > 1 and (medianas.diff().iloc[1:] > 0).all().all():
-                    st.markdown("**Em ambos os grupos, a mediana sobe nas faixas com mais horas de estudo.**")
-                sentido = (
-                    " O grupo com maior mediana muda de uma faixa para outra."
-                    if diferencas.min() < 0 < diferencas.max() else ""
+                maior = diferencas.abs().loc[faixa]
+                if maior < LIMITE_DIFERENCA_PEQUENA:
+                    st.html(
+                        '<p class="destaque">Com o mesmo tempo de estudo, quem trabalha e quem não trabalha '
+                        "tem notas praticamente iguais.</p>"
+                    )
+            grafico(
+                comparacao_trabalho(comparacao, FAIXAS),
+                "comparacao",
+                "As linhas de quem trabalha e de quem não trabalha quase se sobrepõem nas três faixas de estudo.",
+            )
+            if not medianas.empty:
+                mediana_geral = dados.groupby("part_time_job")["exam_score"].median().map(
+                    lambda nota: numero_br(nota, 1)
                 )
-                com_trabalho = numero_br(medianas.loc[faixa, "Yes"], 2)
-                sem_trabalho = numero_br(medianas.loc[faixa, "No"], 2)
+                # Arredonda antes de subtrair para o texto bater com os valores exibidos.
+                com, sem = medianas.loc[faixa, ["Yes", "No"]].round(1)
+                com_trabalho, sem_trabalho = numero_br(com, 1), numero_br(sem, 1)
                 st.markdown(
-                    f"Nas comparações dentro de cada faixa, a maior diferença foi de **{maior} pontos** "
-                    f"em **{faixa}** ({com_trabalho} com trabalho e {sem_trabalho} sem trabalho).{sentido}"
+                    f"A maior diferença entre os grupos foi de {numero_br(abs(com - sem), 1)} pontos, na faixa "
+                    f"**{faixa}** ({com_trabalho} com trabalho e {sem_trabalho} sem trabalho)"
+                    + (", e o grupo à frente muda de uma faixa para outra." if diferencas.min() < 0 < diferencas.max() else ".")
+                    + f" Na base toda, a nota mediana é {mediana_geral['Yes']} para quem trabalha e "
+                    f"{mediana_geral['No']} para quem não trabalha, também uma diferença pequena. "
+                    "Testes estatísticos não indicam que essas diferenças vão além do acaso."
                 )
             menor_grupo = comparacao.loc[
                 comparacao["faixa_estudo"].eq(FAIXAS[0]) & comparacao["part_time_job"].eq("Yes"),
@@ -255,45 +334,56 @@ def evidencias(dados):
             mostrar_grupos(dados)
 
         with qualidade:
-            titulo_painel("Diagnóstico do CSV", "Os totais abaixo se referem às colunas de origem.")
-            st.markdown(f"""
-| Verificação | Resultado |
-| --- | ---: |
-| Linhas / colunas de origem | {numero_br(diagnostico["linhas"])} / {numero_br(diagnostico["colunas"])} |
-| IDs distintos | {numero_br(diagnostico["ids_distintos"])} |
-| Linhas duplicadas | {numero_br(diagnostico["duplicadas"])} |
-| Células vazias | {numero_br(diagnostico["celulas_vazias"])} |
-| Registros com o valor literal `None` na escolaridade dos pais | {numero_br(diagnostico["valores_none"])} |
-""")
+            titulo_painel("Sobre os dados", "De onde vêm os números do painel e o que vale saber antes de usá-los.")
+            no_teto = int(dados["exam_score"].eq(100).sum())
+            st.html(tabela_simples(
+                "Verificações da base",
+                ["Verificação", "Resultado"],
+                [
+                    ["Estudantes na base", numero_br(diagnostico["linhas"])],
+                    ["Informações por estudante", numero_br(diagnostico["colunas"])],
+                    ["Estudantes repetidos", numero_br(diagnostico["duplicadas"])],
+                    ["Campos em branco", numero_br(diagnostico["celulas_vazias"])],
+                    ["Escolaridade dos pais registrada como “None”", numero_br(diagnostico["valores_none"])],
+                    ["Estudantes com a nota máxima (100)", numero_br(no_teto)],
+                ],
+            ))
             st.markdown(
-                "O valor literal `None` foi preservado como veio no CSV. A variável derivada "
-                "`faixa_estudo` mantém os cortes da análise exploratória, com 2 h e 4 h incluídas "
-                "nas faixas que começam nesses valores."
+                "- A base está completa: cada estudante aparece uma vez e não há campos em branco.\n"
+                "- Na escolaridade dos pais, “None” foi mantido como veio. Pode significar “sem escolaridade” "
+                "ou “não informado”; a fonte não esclarece, e essa variável não entra nas conclusões.\n"
+                f"- {numero_br(no_teto)} estudantes tiraram 100. Como a prova não vai além disso, "
+                "não dá para diferenciar o desempenho no topo da escala.\n"
+                "- As faixas de estudo são: menos de 2 h, de 2 h a menos de 4 h e 4 h ou mais. "
+                "Quem estuda exatamente 2 h ou 4 h entra na faixa que começa nesse valor."
             )
 
 
 def analise_filtrada(dados):
     st.html("""
-        <h2 class="titulo-evidencias">Análise por recorte</h2>
-        <p class="descricao-painel">O filtro de trabalho se aplica aos indicadores, ao gráfico e à tabela deste bloco.</p>
+        <h2 class="titulo-evidencias">Análise por saúde mental</h2>
+        <p class="descricao-painel">Escolha um nível de autoavaliação de saúde mental (1 = pior, 10 = melhor).
+        O filtro se aplica aos indicadores, ao gráfico e à tabela deste bloco. Compare a mesma faixa de estudo
+        entre os níveis para ver quanto a saúde mental acompanha a nota.</p>
     """)
     with st.container(key="filtro", border=True, horizontal=True, vertical_alignment="center", gap="medium"):
-        st.html('<p class="filtro-rotulo">Trabalho de meio período</p>', width="content")
+        st.html('<p class="filtro-rotulo">Saúde mental</p>', width="content")
         recorte = st.segmented_control(
-            "Trabalho de meio período",
-            list(FILTROS_TRABALHO),
+            "Saúde mental",
+            list(FILTROS_SAUDE),
             default="Todos",
-            key="recorte_trabalho",
+            key="recorte_saude",
             label_visibility="collapsed",
         ) or "Todos"
 
-    selecionados = filtrar_trabalho(dados, recorte)
+    selecionados = filtrar_saude(dados, recorte)
     if selecionados.empty:
         st.info("Este recorte não tem estudantes na base.")
         return
 
     resumo = resumir_faixas(selecionados)
-    contexto = f"{recorte} · {numero_br(len(selecionados))} estudantes"
+    nome_recorte = "Todos os níveis" if recorte == "Todos" else f"Saúde mental {recorte[0].lower()}{recorte[1:]}"
+    contexto = f"{nome_recorte} · {numero_br(len(selecionados))} estudantes"
     menos_de_duas_horas = selecionados["faixa_estudo"].eq(FAIXAS[0]).sum()
     percentual = 100 * menos_de_duas_horas / len(selecionados)
     nota = numero_br(selecionados["exam_score"].median(), 1)
@@ -302,10 +392,11 @@ def analise_filtrada(dados):
         cartao(
             "Estudam menos de 2 h/dia",
             f"{numero_br(percentual, 1)}%",
-            f"{numero_br(menos_de_duas_horas)} estudantes no recorte",
+            f"{numero_br(menos_de_duas_horas)} estudantes, "
+            f"{proporcao_simples(menos_de_duas_horas, len(selecionados)) or 'nenhum'}",
             "livro",
         ),
-        cartao("Nota mediana", nota, f"Metade dos estudantes tirou até {nota}", "nota"),
+        cartao("Nota mediana", nota, f"Escala de 0 a 100. Metade dos estudantes tirou até {nota}", "nota"),
     ]
     st.html(f'<section class="indicadores" aria-label="Indicadores do recorte">{"".join(indicadores)}</section>')
 
@@ -372,9 +463,13 @@ def main():
         </header>
     """)
 
+    correlacoes = matriz_correlacao(dados)["exam_score"].drop("exam_score")
+    comparacao = comparar_trabalho(dados)
+    principais_achados(dados, correlacoes, comparacao)
+
     with st.container(key="analise_recorte", border=True, gap="small"):
         analise_filtrada(dados)
-    evidencias(dados)
+    evidencias(dados, correlacoes, comparacao)
 
 
 if __name__ == "__main__":

@@ -6,6 +6,9 @@ import pandas as pd
 CSV = Path(__file__).resolve().parents[1] / "habitos_e_desempenho_estudantil.csv"
 FAIXAS = ["Menos de 2 h", "De 2 a menos de 4 h", "4 h ou mais"]
 FILTROS_TRABALHO = {"Todos": None, "Com trabalho": "Yes", "Sem trabalho": "No"}
+# Agrupamento da autoavaliação de saúde mental (1 a 10) definido para o painel;
+# não vem da fonte. Os limites são inclusivos.
+FILTROS_SAUDE = {"Todos": None, "Baixa (1 a 3)": (1, 3), "Média (4 a 7)": (4, 7), "Alta (8 a 10)": (8, 10)}
 
 VARIAVEIS = [
     "study_hours_per_day",
@@ -45,6 +48,13 @@ def filtrar_trabalho(dados: pd.DataFrame, recorte: str) -> pd.DataFrame:
     if trabalho is None:
         return dados
     return dados.loc[dados["part_time_job"].eq(trabalho)]
+
+
+def filtrar_saude(dados: pd.DataFrame, recorte: str) -> pd.DataFrame:
+    limites = FILTROS_SAUDE[recorte]
+    if limites is None:
+        return dados
+    return dados.loc[dados["mental_health_rating"].between(*limites)]
 
 
 def resumir_grupo(dados: pd.DataFrame, coluna: str) -> pd.DataFrame:

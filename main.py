@@ -1,13 +1,17 @@
 from pathlib import Path
 
 import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
 
 from frontend.dados import (
+    FILTROS_SAUDE,
     ROTULOS,
     VARIAVEIS,
     carregar_dados,
     comparar_trabalho,
     diagnosticar_dados,
+    filtrar_saude,
     filtrar_trabalho,
     matriz_correlacao,
     resumir_faixas,
@@ -39,6 +43,17 @@ categoricas = origem.select_dtypes(include=["object", "string"]).drop(columns="s
 for coluna in categoricas:
     print(f"\n{coluna}")
     print(origem[coluna].value_counts(dropna=False))
+
+# Variáveis categóricas não entram na correlação de Pearson; compara-se a nota mediana por categoria.
+print("\nNota mediana por categoria (estudantes entre parênteses)")
+for coluna in categoricas.columns.drop("gender"):
+    resumo_categoria = resumir_grupo(origem, coluna)
+    texto = ", ".join(
+        f"{categoria}: {linha['mediana']:.1f} ({linha['estudantes']:.0f})"
+        for categoria, linha in resumo_categoria.iterrows()
+    )
+    amplitude = resumo_categoria["mediana"].max() - resumo_categoria["mediana"].min()
+    print(f"{coluna}: {texto} | maior diferença: {amplitude:.1f}")
 
 # A leitura compartilhada cria a faixa de estudo com cortes em 2 h e 4 h.
 print(dados["faixa_estudo"].value_counts(sort=False, dropna=False))
@@ -133,6 +148,39 @@ comparacao = (
 
 print("\nNotas por faixa de estudo e trabalho de meio período")
 print(comparacao.round(2).to_string())
+
+
+def permutacao_mediana(grupo_a, grupo_b, repeticoes=10_000, semente=42):
+    """Teste de permutação bicaudal para a diferença de medianas (a - b)."""
+    gerador = np.random.default_rng(semente)
+    observada = np.median(grupo_a) - np.median(grupo_b)
+    valores = np.concatenate([grupo_a, grupo_b])
+    extremos = 0
+    for _ in range(repeticoes):
+        gerador.shuffle(valores)
+        diferenca = np.median(valores[: len(grupo_a)]) - np.median(valores[len(grupo_a):])
+        extremos += abs(diferenca) >= abs(observada)
+    return observada, (extremos + 1) / (repeticoes + 1)
+
+
+print("\nTrabalho de meio período: teste de permutação da diferença de medianas (trabalha - não trabalha)")
+for nome, grupo in [("Base toda", dados), *dados.groupby("faixa_estudo", observed=True)]:
+    trabalha = grupo.loc[grupo["part_time_job"].eq("Yes"), "exam_score"].to_numpy()
+    nao_trabalha = grupo.loc[grupo["part_time_job"].eq("No"), "exam_score"].to_numpy()
+    diferenca, p_valor = permutacao_mediana(trabalha, nao_trabalha)
+    print(f"{nome}: diferença = {diferenca:+.2f}, p = {p_valor:.2f}")
+
+# Agrupamento da saúde mental usado no filtro do painel (1-3, 4-7, 8-10).
+niveis_saude = [recorte for recorte in FILTROS_SAUDE if recorte != "Todos"]
+saude_por_faixa = pd.concat([filtrar_saude(dados, recorte).assign(saude=recorte) for recorte in niveis_saude])
+saude_por_faixa = saude_por_faixa.assign(
+    saude=pd.Categorical(saude_por_faixa["saude"], categories=niveis_saude, ordered=True)
+)
+print("\nNota mediana e número de estudantes por faixa de estudo e saúde mental")
+tabela_saude = saude_por_faixa.pivot_table(
+    index="faixa_estudo", columns="saude", values="exam_score", aggfunc=["median", "count"], observed=True
+)
+print(tabela_saude.round(1).to_string())
 
 resumo_genero = resumir_grupo(dados, "gender")
 print("\nNotas por gênero informado")
